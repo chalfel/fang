@@ -270,7 +270,11 @@ impl Client {
         let mut rows = Rows::new();
         let mut failure: Option<Error> = None;
         loop {
-            let (tag, from, to) = self.next()?;
+            let (tag, from, to) = match self.next() {
+                Ok(message) => message,
+                // A fatal error is the server's last word before it hangs up.
+                Err(error) => return Err(failure.unwrap_or(error)),
+            };
             let body = &self.input[from..to];
             if tag == b'D' {
                 if !rows.push(body) {
