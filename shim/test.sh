@@ -13,7 +13,7 @@ rustc --edition 2024 -C opt-level=1 --test --crate-name fang --extern coil="$out
 if [ "${FANG_SERVER:-docker}" = docker ]; then
   docker rm -f fang-test-postgres > /dev/null 2>&1 || true
   docker run -d --rm --name fang-test-postgres -p 127.0.0.1:55432:5432 \
-      -e POSTGRES_USER=fang -e POSTGRES_PASSWORD=fang -e POSTGRES_DB=fang "${FANG_IMAGE:-postgres:18-alpine}" > /dev/null
+      -e POSTGRES_USER=fang -e POSTGRES_PASSWORD=fang -e POSTGRES_DB=fang "${FANG_IMAGE:-postgres:18}" > /dev/null
   trap 'docker rm -f fang-test-postgres > /dev/null 2>&1' EXIT
   for _ in $(seq 1 60); do
     docker exec fang-test-postgres psql -U fang -h 127.0.0.1 -c 'select 1' > /dev/null 2>&1 && break

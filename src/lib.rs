@@ -9,6 +9,6 @@ mod sys;
 #[cfg(test)]
 mod tests;
 
-pub use client::{Canceller, Client, Config, Error, Statement, Transaction};
+pub use client::{Canceller, Client, Config, Error, SslMode, Statement, Transaction};
 pub use pool::{Lease, Pool};
 pub use protocol::{Column, Notification, Rows, ServerError};

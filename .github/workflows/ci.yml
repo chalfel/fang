@@ -20,7 +20,8 @@ jobs:
     container: ghcr.io/chalfel/rattlec:rattle-3237c1496bb7
     services:
       postgres:
-        image: postgres:18-alpine
+        # Not the Alpine image: the checks turn TLS on with the certificate that Debian's comes with.
+        image: postgres:18
         env:
           POSTGRES_USER: fang
           POSTGRES_PASSWORD: fang

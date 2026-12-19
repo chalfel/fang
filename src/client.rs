@@ -5,7 +5,7 @@
 use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
-use coil::{Deadline, Handle, TIMED_OUT, TcpStream};
+use coil::{Deadline, Handle, TIMED_OUT, TcpStream, TlsStream};
 
 use crate::crypto::base64_encode;
 use crate::protocol::{self, Frame, Notification, Reader, Rows, ServerError};
@@ -19,6 +19,91 @@ const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 const CANCEL_GRACE_SECONDS: u64 = 5;
 /// How much of the data of a `COPY` goes in one message.
 const COPY_CHUNK: usize = 64 * 1024;
+
+/// Whether a connection is encrypted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SslMode {
+    /// Never.
+    Disable,
+    /// If the server can. This is the default.
+    Prefer,
+    /// Always: a server that can't is an error.
+    Require,
+}
+
+/// A connection's socket, bare or under TLS.
+enum Stream {
+    Plain(TcpStream),
+    Tls(TlsStream),
+}
+
+impl Stream {
+    async fn read(&mut self, buffer: &mut [u8], deadline: Option<&Deadline>) -> Result<usize, isize> {
+        match self {
+            Stream::Plain(stream) => match deadline {
+                Some(deadline) => stream.read_by(buffer, deadline).await,
+                None => stream.read(buffer).await,
+            },
+            Stream::Tls(stream) => match deadline {
+                Some(deadline) => stream.read_by(buffer, deadline).await,
+                None => stream.read(buffer).await,
+            },
+        }
+    }
+
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), isize> {
+        match self {
+            Stream::Plain(stream) => stream.write_all(bytes).await,
+            Stream::Tls(stream) => stream.write_all(bytes).await,
+        }
+    }
+}
+
+/// Connects, and puts the socket under TLS if `mode` and the server say so.
+async fn open(handle: &Handle, address: [u8; 4], port: u16, mode: SslMode, name: &Option<String>) -> Result<Stream, Error> {
+    let mut can_fall_back = mode == SslMode::Prefer;
+    loop {
+        let stream = match handle.connect(address, port).await {
+            Ok(stream) => stream,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        if mode == SslMode::Disable || (mode == SslMode::Prefer && !can_fall_back) {
+            return Ok(Stream::Plain(stream));
+        }
+        let mut request = Vec::with_capacity(8);
+        protocol::ssl_request(&mut request);
+        if let Err(error) = stream.write_all(&request).await {
+            return Err(Error::Io(error));
+        }
+        // One byte, and not one more: what follows it belongs to TLS.
+        let mut answer = [0u8; 1];
+        match stream.read(&mut answer).await {
+            Ok(1) => {}
+            Ok(_) => return Err(Error::Closed),
+            Err(error) => return Err(Error::Io(error)),
+        }
+        if answer[0] == b'N' {
+            if mode == SslMode::Require {
+                return Err(Error::Tls("the server doesn't speak TLS"));
+            }
+            return Ok(Stream::Plain(stream));
+        }
+        if answer[0] != b'S' {
+            return Err(Error::Protocol("a bad answer to the request for TLS"));
+        }
+        let name = match name {
+            Some(name) => Some(name.as_str()),
+            None => None,
+        };
+        match TlsStream::connect_unverified(stream, name).await {
+            Ok(stream) => return Ok(Stream::Tls(stream)),
+            // With `Prefer`, a server whose TLS this client can't speak is
+            // tried again without it.
+            Err(_) if can_fall_back => can_fall_back = false,
+            Err(_) => return Err(Error::Tls("the TLS handshake failed")),
+        }
+    }
+}
 
 pub enum Error {
     /// A system call failed, with this negated error number.
@@ -34,6 +119,8 @@ pub enum Error {
     RolledBack,
     /// The server sent something that isn't the protocol.
     Protocol(&'static str),
+    /// The connection couldn't be encrypted as `SslMode::Require` asks.
+    Tls(&'static str),
     /// Authentication couldn't be done, or the server failed to prove itself.
     Auth(&'static str),
     /// The server refused a statement. The connection is still usable.
@@ -66,6 +153,7 @@ impl Error {
             Error::RolledBack => b"the transaction had failed, so it was rolled back".to_vec(),
             Error::Protocol(what) => what.as_bytes().to_vec(),
             Error::Auth(what) => what.as_bytes().to_vec(),
+            Error::Tls(what) => what.as_bytes().to_vec(),
             Error::Server(error) => {
                 let mut text = error.code.clone();
                 text.extend_from_slice(b": ");
@@ -85,6 +173,8 @@ pub struct Config {
     connect_timeout: Duration,
     query_timeout: Option<Duration>,
     statement_cache: usize,
+    ssl_mode: SslMode,
+    server_name: Option<String>,
 }
 
 impl Clone for Config {
@@ -98,6 +188,8 @@ impl Clone for Config {
             connect_timeout: self.connect_timeout,
             query_timeout: self.query_timeout,
             statement_cache: self.statement_cache,
+            ssl_mode: self.ssl_mode,
+            server_name: self.server_name.clone(),
         }
     }
 }
@@ -114,6 +206,8 @@ impl Config {
             connect_timeout: Duration::from_secs(5),
             query_timeout: None,
             statement_cache: 64,
+            ssl_mode: SslMode::Prefer,
+            server_name: None,
         }
     }
 
@@ -153,6 +247,24 @@ impl Config {
         self
     }
 
+    /// Whether to encrypt the connection with TLS 1.3. The default is
+    /// `SslMode::Prefer`: encrypted when the server can.
+    ///
+    /// The server's certificate isn't checked, as with libpq's
+    /// `sslmode=require`: nobody who listens can read the connection, but
+    /// somebody who stands between the two ends can pose as the server.
+    pub fn ssl_mode(mut self, mode: SslMode) -> Config {
+        self.ssl_mode = mode;
+        self
+    }
+
+    /// The server's host name, which hosted services need in the TLS
+    /// handshake to tell which database is meant.
+    pub fn server_name(mut self, name: &str) -> Config {
+        self.server_name = Some(String::from(name));
+        self
+    }
+
     /// How many of the statements that `execute` runs stay prepared on a
     /// connection, so that running one again skips its parsing and planning.
     /// The default is 64, and 0 keeps none.
@@ -170,6 +282,8 @@ pub struct Canceller {
     port: u16,
     pid: u32,
     key: u32,
+    ssl_mode: SslMode,
+    server_name: Option<String>,
 }
 
 impl Canceller {
@@ -177,10 +291,8 @@ impl Canceller {
     /// statement then fails with code `57014`. If it has already finished,
     /// nothing happens.
     pub async fn cancel(&self) -> Result<(), Error> {
-        let stream = match self.handle.connect(self.address, self.port).await {
-            Ok(stream) => stream,
-            Err(error) => return Err(Error::Io(error)),
-        };
+        // Encrypted if the connection is, so that it takes the same road to the server.
+        let mut stream = open(&self.handle, self.address, self.port, self.ssl_mode, &self.server_name).await?;
         let mut message = Vec::with_capacity(16);
         protocol::cancel_request(&mut message, self.pid, self.key);
         match stream.write_all(&message).await {
@@ -196,7 +308,7 @@ pub struct Statement {
 }
 
 pub struct Client {
-    stream: TcpStream,
+    stream: Stream,
     input: Vec<u8>,
     /// `input[start..filled]` is what has been received and not yet used.
     start: usize,
@@ -218,6 +330,9 @@ pub struct Client {
     pid: u32,
     key: u32,
     query_timeout: Option<Duration>,
+    /// `Require` if the connection is encrypted, and `Disable` if it isn't.
+    ssl_mode: SslMode,
+    server_name: Option<String>,
     deadline: Deadline,
     /// Whether reads give up at the deadline.
     is_timed: bool,
@@ -246,10 +361,8 @@ impl Client {
     }
 
     async fn start(handle: &Handle, config: &Config) -> Result<Client, Error> {
-        let stream = match handle.connect(config.address, config.port).await {
-            Ok(stream) => stream,
-            Err(error) => return Err(Error::Io(error)),
-        };
+        let stream = open(handle, config.address, config.port, config.ssl_mode, &config.server_name).await?;
+        let ssl_mode = if matches!(stream, Stream::Tls(_)) { SslMode::Require } else { SslMode::Disable };
         let mut input = Vec::new();
         input.resize(INITIAL_BUFFER, 0);
         let mut client = Client {
@@ -269,6 +382,8 @@ impl Client {
             pid: 0,
             key: 0,
             query_timeout: config.query_timeout,
+            ssl_mode,
+            server_name: config.server_name.clone(),
             deadline: handle.deadline(config.connect_timeout),
             is_timed: false,
             notifications: Vec::new(),
@@ -314,7 +429,20 @@ impl Client {
 
     /// What another task needs to cancel a statement that this connection runs.
     pub fn canceller(&self) -> Canceller {
-        Canceller { handle: self.handle.clone(), address: self.address, port: self.port, pid: self.pid, key: self.key }
+        Canceller {
+            handle: self.handle.clone(),
+            address: self.address,
+            port: self.port,
+            pid: self.pid,
+            key: self.key,
+            ssl_mode: self.ssl_mode,
+            server_name: self.server_name.clone(),
+        }
+    }
+
+    /// Whether the connection is under TLS.
+    pub fn is_encrypted(&self) -> bool {
+        self.ssl_mode == SslMode::Require
     }
 
     /// Changes the limit that `Config::query_timeout` set, for the calls that follow.
@@ -442,11 +570,8 @@ impl Client {
                 let size = self.input.len();
                 self.input.resize(size * 2, 0);
             }
-            let read = if self.is_timed {
-                self.stream.read_by(&mut self.input[self.filled..], &self.deadline).await
-            } else {
-                self.stream.read(&mut self.input[self.filled..]).await
-            };
+            let deadline = if self.is_timed { Some(&self.deadline) } else { None };
+            let read = self.stream.read(&mut self.input[self.filled..], deadline).await;
             match read {
                 // The limit passed. The connection is whole: nothing was half read.
                 Err(TIMED_OUT) if self.is_timed => return Err(Error::QueryTimeout),

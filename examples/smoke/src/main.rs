@@ -3,7 +3,7 @@
 //! `FANG_ADDRESS` and `FANG_PORT` name another place.
 
 use coil::{Handle, Runtime};
-use fang::{Client, Config, Error, Pool, Rows};
+use fang::{Client, Config, Error, Pool, Rows, SslMode};
 
 /// The server is on 127.0.0.1:55432, unless `FANG_ADDRESS` and `FANG_PORT` say otherwise.
 fn config() -> Config {
@@ -62,6 +62,56 @@ fn decimal(mut value: usize) -> Vec<u8> {
 }
 
 async fn checks(handle: Handle) {
+    // ---- TLS, which the server is told to turn on. It needs a certificate:
+    // the Debian image of PostgreSQL comes with one.
+    let mut admin = match Client::connect(&handle, &config().ssl_mode(SslMode::Disable)).await {
+        Ok(client) => client,
+        Err(error) => fail("connect without TLS", &error),
+    };
+    check("a connection without TLS", !admin.is_encrypted());
+    if ok("show ssl", admin.query("show ssl").await).get_str(0, 0) != Some("on") {
+        ok("certificate", admin.query("alter system set ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'").await);
+        ok("key", admin.query("alter system set ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'").await);
+        ok("ssl on", admin.query("alter system set ssl = on").await);
+        ok("reload", admin.query("select pg_reload_conf()").await);
+        handle.sleep(std::time::Duration::from_millis(500)).await;
+    }
+    check("the server has TLS on", ok("show ssl", admin.query("show ssl").await).get_str(0, 0) == Some("on"));
+    let mut secure = match Client::connect(&handle, &config().ssl_mode(SslMode::Require).server_name("localhost")).await {
+        Ok(client) => client,
+        Err(error) => fail("connect with TLS", &error),
+    };
+    check("a connection with TLS", secure.is_encrypted());
+    let rows = ok("pg_stat_ssl", secure.query("select ssl, version, cipher from pg_stat_ssl where pid = pg_backend_pid()").await);
+    check("the server sees TLS 1.3", rows.get_bool(0, 0) == Some(true) && rows.get_str(0, 1) == Some("TLSv1.3"));
+    check("with the one cipher suite", rows.get_str(0, 2) == Some("TLS_CHACHA20_POLY1305_SHA256"));
+    let rows = ok("pg_stat_ssl", admin.query("select ssl from pg_stat_ssl where pid = pg_backend_pid()").await);
+    check("and the other one bare", rows.get_bool(0, 0) == Some(false));
+    // Enough rows to fill many records each way.
+    let rows = ok("a large result over TLS", secure.query("select i, repeat('x', 100) from generate_series(1, 50000) as i").await);
+    check("every row arrived", rows.len() == 50000 && rows.get_i64(49999, 0) == Some(50000));
+    let long = "y".repeat(300_000);
+    let rows = ok("a large parameter over TLS", secure.execute("select length($1), md5($1)", &[Some(long.as_bytes())]).await);
+    check("every byte arrived", rows.get_i64(0, 0) == Some(300_000));
+    let rows = ok("the same without TLS", admin.execute("select length($1), md5($1)", &[Some(long.as_bytes())]).await);
+    check("and they were the same bytes", rows.get(0, 1).is_some() && rows.get(0, 1) == ok("again", secure.execute("select length($1), md5($1)", &[Some(long.as_bytes())]).await).get(0, 1));
+    // A statement that runs too long is cancelled over TLS too.
+    secure.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+    match secure.query("select pg_sleep(10)").await {
+        Err(Error::QueryTimeout) => {}
+        _ => check("a slow statement over TLS times out", false),
+    }
+    secure.set_query_timeout(None);
+    check("and the connection goes on", ok("after", secure.query("select 1").await).get_i64(0, 0) == Some(1));
+    secure.close().await;
+    let preferred = match Client::connect(&handle, &config()).await {
+        Ok(client) => client,
+        Err(error) => fail("connect by default", &error),
+    };
+    check("the default takes TLS when it is there", preferred.is_encrypted());
+    preferred.close().await;
+    admin.close().await;
+
     // ---- Connecting
     let mut client = match Client::connect(&handle, &config()).await {
         Ok(client) => client,
@@ -618,6 +668,28 @@ async fn checks(handle: Handle) {
         }
     }
     client.close().await;
+
+    // ---- A server without TLS
+    let mut admin = match Client::connect(&handle, &config()).await {
+        Ok(client) => client,
+        Err(error) => fail("connect", &error),
+    };
+    ok("ssl off", admin.query("alter system set ssl = off").await);
+    ok("reload", admin.query("select pg_reload_conf()").await);
+    handle.sleep(std::time::Duration::from_millis(500)).await;
+    match Client::connect(&handle, &config().ssl_mode(SslMode::Require)).await {
+        Err(Error::Tls(_)) => {}
+        _ => check("TLS is required of a server that has none", false),
+    }
+    let bare = match Client::connect(&handle, &config()).await {
+        Ok(client) => client,
+        Err(error) => fail("connect by default to a server without TLS", &error),
+    };
+    check("the default goes without TLS when there is none", !bare.is_encrypted());
+    bare.close().await;
+    ok("ssl on", admin.query("alter system set ssl = on").await);
+    ok("reload", admin.query("select pg_reload_conf()").await);
+    admin.close().await;
 
     println!("ok");
 }
