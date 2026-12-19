@@ -1,11 +1,27 @@
 //! End-to-end checks against a real server, which `shim/test.sh` starts:
 //! PostgreSQL on 127.0.0.1:55432, with user, password and database `fang`.
+//! `FANG_ADDRESS` and `FANG_PORT` name another place.
 
 use coil::{Handle, Runtime};
 use fang::{Client, Config, Error, Pool, Rows};
 
+/// The server is on 127.0.0.1:55432, unless `FANG_ADDRESS` and `FANG_PORT` say otherwise.
 fn config() -> Config {
-    Config::new("fang").port(55432).password("fang")
+    let mut address = [127u8, 0, 0, 1];
+    if let Ok(text) = std::env::var("FANG_ADDRESS") {
+        let mut i = 0;
+        for part in text.split('.') {
+            if i < 4 {
+                address[i] = part.parse::<u8>().unwrap_or(address[i]);
+            }
+            i += 1;
+        }
+    }
+    let port = match std::env::var("FANG_PORT") {
+        Ok(text) => text.parse::<u16>().unwrap_or(55432),
+        Err(_) => 55432,
+    };
+    Config::new("fang").address(address[0], address[1], address[2], address[3]).port(port).password("fang")
 }
 
 fn fail(what: &str, error: &Error) -> ! {
