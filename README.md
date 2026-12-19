@@ -3,8 +3,9 @@
 A PostgreSQL driver for [Rattle](https://github.com/anthropics/rattle), written from the wire protocol up.
 It has no dependencies: the protocol, SCRAM-SHA-256 and the hashing it needs are all here.
 
-> **Status: work in progress.** The logic is tested with rustc over a libc shim, against a real
-> PostgreSQL. It has not been through Rattle's compiler yet, so expect fixes there.
+> **Status: early, but real.** It builds with Rattle's compiler with every proof checked, so it is
+> proved memory safe, and the build Rattle makes passes the checks against a real PostgreSQL. It has no
+> functional contracts yet, and Rattle itself is a research preview that isn't security audited.
 
 ```rust
 use fang::{Client, Config};
