@@ -324,7 +324,7 @@ impl Rows {
             self.columns.push(Column { name, type_oid });
             i += 1;
         }
-        reader.is_empty()
+        !reader.failed && reader.is_empty()
     }
 
     /// Takes a `DataRow`. It gives `false` if the message is malformed.
