@@ -13,5 +13,5 @@ bazel_dep(name = "coil")
 git_override(
     module_name = "coil",
     remote = "https://github.com/chalfel/coil.git",
-    commit = "d6e2c7eee4b220db8e50269f1ed84c00eb11e001",
+    commit = "33db4e8d671a88fcb4fce8e300e82ef8ae81c2f4",
 )
