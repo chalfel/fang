@@ -90,7 +90,8 @@ bazel test //:fang_test   # the unit tests, under Rattle
 The unit tests check the hashing against the RFCs' vectors, SCRAM against RFC 7677's exchange, each
 message's bytes, and that no backend bytes can make a reader panic. `examples/smoke` runs about a
 hundred checks against a real server, the pool's among them. The rustc build needs a checkout of coil
-beside this one.
+beside this one. CI runs both: the rustc build, and Rattle's build with every proof checked, in the
+[rattlec](https://github.com/chalfel/rattlec) image.
 
 ## Not there yet
 
