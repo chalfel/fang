@@ -11,5 +11,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: git clone --depth 1 https://github.com/chalfel/coil ../coil
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: ./shim/test.sh

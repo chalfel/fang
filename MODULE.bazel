@@ -8,3 +8,10 @@ local_path_override(
     # A checkout of https://github.com/anthropics/rattle, with its compiler built.
     path = "../rattle-src/rattle",
 )
+
+bazel_dep(name = "coil")
+git_override(
+    module_name = "coil",
+    remote = "https://github.com/chalfel/coil.git",
+    commit = "d6e2c7eee4b220db8e50269f1ed84c00eb11e001",
+)

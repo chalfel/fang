@@ -4,7 +4,10 @@ package(default_visibility = ["//visibility:public"])
 
 rattle_library(
     name = "fang",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@coil",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

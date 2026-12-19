@@ -6,7 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out=build/shim
 ./shim/build.sh "$out"
-rustc --edition 2024 -C opt-level=1 --test --crate-name fang "$out/src/lib.rs" -o "$out/unit"
+rustc --edition 2024 -C opt-level=1 --test --crate-name fang --extern coil="$out/libcoil.rlib" \
+    "$out/src/lib.rs" -o "$out/unit"
 "$out/unit" --quiet
 
 if [ "${FANG_SERVER:-docker}" = docker ]; then
