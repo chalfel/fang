@@ -303,6 +303,322 @@ async fn checks(handle: Handle) {
     }
     check("connecting gives up in time", started.elapsed().as_millis() < 2000);
 
+    // ---- Typed values
+    let mut client = match Client::connect(&handle, &config()).await {
+        Ok(client) => client,
+        Err(error) => fail("connect again", &error),
+    };
+    check("the server's process is known", client.pid() != 0);
+    let rows = ok(
+        "typed",
+        client
+            .query("select 1.5::float8 as f, 'NaN'::float8, 1e300::float8, 12.25::numeric, 'a\\000b'::bytea as b, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, date '2024-02-29', timestamp '2024-02-29 12:34:56.789', timestamptz '2024-02-29 12:34:56+00' at time zone 'UTC', date '1969-12-31', null::float8, 'x'::text, '{\"a\": 1}'::jsonb")
+            .await,
+    );
+    check("a float", rows.get_f64(0, 0) == Some(1.5));
+    check("not a number", rows.get_f64(0, 1).map(|value| value.is_nan()) == Some(true));
+    check("a large float", rows.get_f64(0, 2) == Some(1e300));
+    check("a numeric", rows.get_f64(0, 3) == Some(12.25));
+    check("bytes", rows.get_bytes(0, 4) == Some(vec![b'a', 0, b'b']));
+    check("a uuid", rows.get_uuid(0, 5) == Some([0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a, 0x11]));
+    check("a date", rows.get_date(0, 6) == Some(19782));
+    check("a timestamp", rows.get_timestamp(0, 7) == Some(1709210096789000));
+    check("a timestamp at a zone", rows.get_timestamp(0, 8) == Some(1709210096000000));
+    check("a date before 1970", rows.get_date(0, 9) == Some(-1));
+    check("a null float", rows.get_f64(0, 10).is_none());
+    check("text isn't a float", rows.get_f64(0, 11).is_none() && rows.get_str(0, 11) == Some("x"));
+    check("json as text", rows.get_str(0, 12) == Some("{\"a\": 1}"));
+    check("columns by name", rows.column("f") == Some(0) && rows.column("b") == Some(4) && rows.column("nope").is_none());
+    ok("zone", client.query("set time zone 'America/Sao_Paulo'").await);
+    let rows = ok("zoned", client.query("select timestamptz '2024-02-29 12:34:56.5+00', timestamptz 'infinity'").await);
+    check("the server writes the zone's offset", rows.get(0, 0) == Some(&b"2024-02-29 09:34:56.5-03"[..]));
+    check("which is read back to UTC", rows.get_timestamp(0, 0) == Some(1709210096500000));
+    check("infinity is no timestamp", rows.get_timestamp(0, 1).is_none());
+    ok("zone", client.query("set time zone 'UTC'").await);
+    let rows = ok("command", client.query("create temp table things (id int primary key, name text)").await);
+    check("the command's tag", rows.command == b"CREATE TABLE");
+    let rows = ok("command", client.query("insert into things values (1, 'one'), (2, 'two')").await);
+    check("an insert's tag and count", rows.command == b"INSERT" && rows.affected == 2);
+
+    // ---- Transactions
+    {
+        let mut transaction = match client.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin", &error),
+        };
+        check("inside a transaction", transaction.status == b'T');
+        ok("insert in a transaction", transaction.execute("insert into things values ($1, $2)", &[Some(b"3"), Some(b"three")]).await);
+        if let Err(error) = transaction.commit().await {
+            fail("commit", &error);
+        }
+    }
+    check("idle after a commit", client.status == b'I');
+    check("the commit holds", ok("count", client.query("select count(*) from things").await).get_i64(0, 0) == Some(3));
+    {
+        let mut transaction = match client.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin", &error),
+        };
+        ok("delete in a transaction", transaction.query("delete from things").await);
+        if let Err(error) = transaction.rollback().await {
+            fail("rollback", &error);
+        }
+    }
+    check("a rollback undoes", ok("count", client.query("select count(*) from things").await).get_i64(0, 0) == Some(3));
+    {
+        let mut transaction = match client.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin", &error),
+        };
+        ok("delete in a dropped transaction", transaction.query("delete from things").await);
+    }
+    check("a dropped transaction is still open", client.status == b'T' && !client.is_idle());
+    check("and is rolled back by the next call", ok("count", client.query("select count(*) from things").await).get_i64(0, 0) == Some(3));
+    check("idle after that", client.status == b'I' && client.is_idle());
+    {
+        let mut transaction = match client.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin", &error),
+        };
+        ok("insert before a savepoint", transaction.query("insert into things values (4, 'four')").await);
+        if let Err(error) = transaction.savepoint("here \"quoted\"").await {
+            fail("savepoint", &error);
+        }
+        check("a failure inside", code_of(transaction.query("insert into things values (4, 'again')").await) == b"23505");
+        check("fails the transaction", transaction.status == b'E');
+        check("and what follows", code_of(transaction.query("select 1").await) == b"25P02");
+        if let Err(error) = transaction.rollback_to("here \"quoted\"").await {
+            fail("rollback to", &error);
+        }
+        check("a savepoint clears the failure", transaction.status == b'T');
+        if let Err(error) = transaction.commit().await {
+            fail("commit after a savepoint", &error);
+        }
+    }
+    check("what came before the savepoint holds", ok("count", client.query("select count(*) from things").await).get_i64(0, 0) == Some(4));
+    {
+        let mut transaction = match client.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin", &error),
+        };
+        ok("insert", transaction.query("insert into things values (5, 'five')").await);
+        check("a failure", code_of(transaction.query("select 1/0").await) == b"22012");
+        match transaction.commit().await {
+            Err(Error::RolledBack) => {}
+            _ => check("committing a failed transaction says that it rolled back", false),
+        }
+    }
+    check("idle after a failed commit", client.status == b'I');
+    check("and nothing of it holds", ok("count", client.query("select count(*) from things").await).get_i64(0, 0) == Some(4));
+
+    // ---- The statement cache
+    let prepared = "select count(*) from pg_prepared_statements";
+    let before = ok("prepared", client.query(prepared).await).get_i64(0, 0).unwrap_or(-1);
+    let mut i = 0;
+    while i < 5 {
+        let rows = ok("a kept statement", client.execute("select name from things where id = $1", &[Some(b"2")]).await);
+        check("a kept statement answers", rows.get(0, 0) == Some(&b"two"[..]));
+        i += 1;
+    }
+    let after = ok("prepared", client.query(prepared).await).get_i64(0, 0).unwrap_or(-1);
+    check("five runs prepare once", after == before + 1);
+    // A statement that fails to run is prepared all the same, and kept.
+    check("a failing run", code_of(client.execute("insert into things values ($1, 'dup')", &[Some(b"1")]).await) == b"23505");
+    check("a failing run again", code_of(client.execute("insert into things values ($1, 'dup')", &[Some(b"1")]).await) == b"23505");
+    check("is kept once", ok("prepared", client.query(prepared).await).get_i64(0, 0) == Some(before + 2));
+    // One that fails to parse isn't.
+    let kept = client.cached_statements();
+    check("a syntax error", code_of(client.execute("selec $1", &[Some(b"1")]).await) == b"42601");
+    check("keeps nothing", client.cached_statements() == kept);
+    // A change of the table under a kept statement.
+    let rows = ok("star", client.execute("select * from things where id = $1", &[Some(b"1")]).await);
+    check("two columns", rows.columns().len() == 2);
+    ok("alter", client.query("alter table things add column extra int").await);
+    let rows = ok("star after an alter", client.execute("select * from things where id = $1", &[Some(b"1")]).await);
+    check("a kept statement survives a changed table", rows.columns().len() == 3);
+    // Statements freed behind its back.
+    ok("deallocate", client.query("deallocate all").await);
+    let rows = ok("after deallocate", client.execute("select name from things where id = $1", &[Some(b"1")]).await);
+    check("a freed statement is prepared again", rows.get(0, 0) == Some(&b"one"[..]));
+    // A small cache frees what it pushes out.
+    let mut small = match Client::connect(&handle, &config().statement_cache(2)).await {
+        Ok(client) => client,
+        Err(error) => fail("connect with a small cache", &error),
+    };
+    for sql in ["select $1::int + 1", "select $1::int + 2", "select $1::int + 3", "select $1::int + 4", "select $1::int + 1"] {
+        ok("a small cache", small.execute(sql, &[Some(b"1")]).await);
+    }
+    check("the cache holds its size", small.cached_statements() == 2);
+    ok("flush the frees", small.execute("select $1::int + 1", &[Some(b"1")]).await);
+    check("and the server holds no more", ok("prepared", small.query(prepared).await).get_i64(0, 0) == Some(2));
+    let mut none = match Client::connect(&handle, &config().statement_cache(0)).await {
+        Ok(client) => client,
+        Err(error) => fail("connect with no cache", &error),
+    };
+    ok("no cache", none.execute("select $1::int", &[Some(b"1")]).await);
+    ok("no cache", none.execute("select $1::int", &[Some(b"1")]).await);
+    check("no cache prepares nothing", ok("prepared", none.query(prepared).await).get_i64(0, 0) == Some(0));
+    none.close().await;
+
+    // ---- COPY
+    ok("create", client.query("create temp table loaded (id int, name text)").await);
+    match client.copy_in("copy loaded from stdin", b"1\tone\n2\ttwo\n3\t\\N\n").await {
+        Ok(count) => check("three rows copied in", count == 3),
+        Err(error) => fail("copy in", &error),
+    }
+    let rows = ok("loaded", client.query("select count(*), count(name) from loaded").await);
+    check("the rows are there", rows.get_i64(0, 0) == Some(3) && rows.get_i64(0, 1) == Some(2));
+    let mut big = Vec::new();
+    let mut i = 0;
+    while i < 50000 {
+        big.extend_from_slice(decimal(i).as_slice());
+        big.extend_from_slice(b"\tname of a row that is long enough to fill several messages\n");
+        i += 1;
+    }
+    match client.copy_in("copy loaded from stdin", &big).await {
+        Ok(count) => check("fifty thousand rows copied in", count == 50000),
+        Err(error) => fail("a large copy in", &error),
+    }
+    match client.copy_out("copy (select id, name from loaded where id < 3 and name not like 'name%' order by id) to stdout").await {
+        Ok(data) => check("rows copied out", data == b"1\tone\n2\ttwo\n"),
+        Err(error) => fail("copy out", &error),
+    }
+    match client.copy_out("copy loaded to stdout with (format csv)").await {
+        Ok(data) => check("a large copy out", data.len() > 3_000_000 && data.starts_with(b"1,one\n")),
+        Err(error) => fail("a large copy out", &error),
+    }
+    match client.copy_in("copy loaded from stdin", b"not a number\tx\n").await {
+        Err(Error::Server(error)) => check("bad data is 22P02", error.code == b"22P02"),
+        _ => check("bad data is refused", false),
+    }
+    // A call that carries no data refuses a COPY, and the connection goes on.
+    check("a copy through query is 57014", code_of(client.query("copy loaded from stdin").await) == b"57014");
+    check("still working after copies", ok("after copies", client.query("select 8").await).get_i64(0, 0) == Some(8));
+
+    // ---- LISTEN and NOTIFY
+    let mut listener = match Client::connect(&handle, &config()).await {
+        Ok(client) => client,
+        Err(error) => fail("listener connect", &error),
+    };
+    if let Err(error) = listener.listen("fang \"news\"").await {
+        fail("listen", &error);
+    }
+    match listener.notification(Some(std::time::Duration::from_millis(50))).await {
+        Ok(None) => {}
+        _ => check("no notification yet", false),
+    }
+    if let Err(error) = client.notify("fang \"news\"", "first").await {
+        fail("notify", &error);
+    }
+    match listener.notification(Some(std::time::Duration::from_secs(5))).await {
+        Ok(Some(notification)) => {
+            check("the channel", notification.channel == b"fang \"news\"");
+            check("the payload", notification.payload == b"first");
+            check("the sender", notification.pid == client.pid());
+        }
+        _ => check("a notification arrives", false),
+    }
+    // One that arrives while the listener runs a query is kept for later.
+    ok("notify", client.query("notify \"fang \"\"news\"\"\", 'second'; notify \"fang \"\"news\"\"\", 'third'").await);
+    handle.sleep(std::time::Duration::from_millis(50)).await;
+    check("the listener still queries", ok("listener query", listener.query("select 9").await).get_i64(0, 0) == Some(9));
+    match listener.notification(None).await {
+        Ok(Some(notification)) => check("the second, kept", notification.payload == b"second"),
+        _ => check("a kept notification", false),
+    }
+    let kept = listener.take_notifications();
+    check("the third, taken", kept.len() == 1 && kept[0].payload == b"third");
+    // A task that waits is woken by a notification sent later.
+    let waiting = handle.spawn(async move {
+        let got = match listener.notification(Some(std::time::Duration::from_secs(5))).await {
+            Ok(Some(notification)) => notification.payload,
+            _ => Vec::new(),
+        };
+        listener.close().await;
+        got
+    });
+    handle.sleep(std::time::Duration::from_millis(50)).await;
+    if let Err(error) = client.notify("fang \"news\"", "late").await {
+        fail("notify", &error);
+    }
+    check("a waiting task gets it", waiting.await == b"late");
+
+    // ---- Timeouts and cancelling
+    let mut timed = match Client::connect(&handle, &config().query_timeout(std::time::Duration::from_millis(200))).await {
+        Ok(client) => client,
+        Err(error) => fail("timed connect", &error),
+    };
+    check("a quick statement passes", ok("quick", timed.query("select 1").await).get_i64(0, 0) == Some(1));
+    let started = std::time::Instant::now();
+    match timed.query("select pg_sleep(10)").await {
+        Err(Error::QueryTimeout) => {}
+        _ => check("a slow statement times out", false),
+    }
+    let took = started.elapsed().as_millis();
+    check("in about the limit", took >= 190 && took < 1500);
+    check("the connection survives a timeout", !timed.is_broken() && timed.is_idle());
+    check("and answers", ok("after a timeout", timed.query("select 2").await).get_i64(0, 0) == Some(2));
+    match timed.execute("select pg_sleep($1::int)", &[Some(b"10")]).await {
+        Err(Error::QueryTimeout) => {}
+        _ => check("a slow statement with parameters times out", false),
+    }
+    check("and answers again", ok("after a timeout", timed.execute("select $1::int", &[Some(b"3")]).await).get_i64(0, 0) == Some(3));
+    {
+        let mut transaction = match timed.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin", &error),
+        };
+        match transaction.query("select pg_sleep(10)").await {
+            Err(Error::QueryTimeout) => {}
+            _ => check("a slow statement in a transaction times out", false),
+        }
+        check("which fails the transaction", transaction.status == b'E');
+    }
+    check("and works after it", ok("after", timed.query("select 4").await).get_i64(0, 0) == Some(4));
+    timed.set_query_timeout(None);
+    check("no limit, no timeout", ok("no limit", timed.query("select 5 from pg_sleep(0.4)").await).get_i64(0, 0) == Some(5));
+    // Another task cancels a statement.
+    let canceller = timed.canceller();
+    let other = handle.clone();
+    let cancelling = handle.spawn(async move {
+        other.sleep(std::time::Duration::from_millis(100)).await;
+        canceller.cancel().await.is_ok()
+    });
+    let started = std::time::Instant::now();
+    check("a cancelled statement is 57014", code_of(timed.query("select pg_sleep(10)").await) == b"57014");
+    check("it stopped early", started.elapsed().as_millis() < 2000);
+    check("the cancel was sent", cancelling.await);
+    check("and the connection goes on", ok("after a cancel", timed.query("select 6").await).get_i64(0, 0) == Some(6));
+    timed.close().await;
+
+    // ---- The pool's limits on age
+    let aged = Pool::new(&handle, config(), 2).max_lifetime(std::time::Duration::from_millis(150));
+    let first = ok("aged", aged.query("select pg_backend_pid()").await).get_i64(0, 0);
+    check("a young connection is reused", ok("aged", aged.query("select pg_backend_pid()").await).get_i64(0, 0) == first);
+    handle.sleep(std::time::Duration::from_millis(200)).await;
+    check("an old one is replaced", ok("aged", aged.query("select pg_backend_pid()").await).get_i64(0, 0) != first);
+    let rested = Pool::new(&handle, config(), 2).idle_timeout(std::time::Duration::from_millis(150));
+    let first = ok("rested", rested.query("select pg_backend_pid()").await).get_i64(0, 0);
+    handle.sleep(std::time::Duration::from_millis(50)).await;
+    check("a connection in use stays", ok("rested", rested.query("select pg_backend_pid()").await).get_i64(0, 0) == first);
+    handle.sleep(std::time::Duration::from_millis(200)).await;
+    check("one that sat too long is replaced", ok("rested", rested.query("select pg_backend_pid()").await).get_i64(0, 0) != first);
+    {
+        let mut lease = match pool.get().await {
+            Ok(lease) => lease,
+            Err(error) => fail("lease", &error),
+        };
+        let mut transaction = match lease.begin().await {
+            Ok(transaction) => transaction,
+            Err(error) => fail("begin on a lease", &error),
+        };
+        check("a transaction on a lease", ok("in it", transaction.query("select 7").await).get_i64(0, 0) == Some(7));
+        if let Err(error) = transaction.commit().await {
+            fail("commit on a lease", &error);
+        }
+    }
+    client.close().await;
+
     println!("ok");
 }
 

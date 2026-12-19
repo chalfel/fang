@@ -3,7 +3,9 @@
 
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use coil::{Handle, Permit, Semaphore};
 
@@ -15,6 +17,8 @@ struct Inner {
     config: Config,
     idle: RefCell<Vec<Client>>,
     permits: Semaphore,
+    max_lifetime: Cell<Duration>,
+    idle_timeout: Cell<Duration>,
 }
 
 /// Cloning it gives another handle to the same connections.
@@ -74,14 +78,43 @@ impl Pool {
                 config,
                 idle: RefCell::new(Vec::new()),
                 permits: handle.semaphore(size),
+                max_lifetime: Cell::new(Duration::from_secs(30 * 60)),
+                idle_timeout: Cell::new(Duration::from_secs(10 * 60)),
             }),
         }
+    }
+
+    /// How old a connection may get before the pool stops handing it out.
+    /// The default is 30 minutes.
+    pub fn max_lifetime(self, duration: Duration) -> Pool {
+        self.inner.max_lifetime.set(duration);
+        self
+    }
+
+    /// How long a connection may sit unused before the pool closes it instead
+    /// of handing it out. The default is 10 minutes.
+    pub fn idle_timeout(self, duration: Duration) -> Pool {
+        self.inner.idle_timeout.set(duration);
+        self
     }
 
     /// A connection, waiting for one if all are in use.
     pub async fn get(&self) -> Result<Lease, Error> {
         let permit = self.inner.permits.acquire().await;
-        let idle = self.inner.idle.borrow_mut().pop();
+        // Connections that are too old, or sat too long, are closed on the way.
+        let mut idle: Option<Client> = None;
+        loop {
+            let next = self.inner.idle.borrow_mut().pop();
+            match next {
+                Some(client) => {
+                    if client.age() < self.inner.max_lifetime.get() && client.idle_for() < self.inner.idle_timeout.get() {
+                        idle = Some(client);
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
         self.lease(permit, idle).await
     }
 

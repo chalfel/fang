@@ -2,18 +2,23 @@
 //! buffer, sends that once, and reads the answers, waiting without blocking
 //! its thread.
 
-use std::time::Duration;
+use std::ops::{Deref, DerefMut};
+use std::time::{Duration, Instant};
 
-use coil::{Handle, TcpStream};
+use coil::{Deadline, Handle, TIMED_OUT, TcpStream};
 
 use crate::crypto::base64_encode;
-use crate::protocol::{self, Frame, Reader, Rows, ServerError};
+use crate::protocol::{self, Frame, Notification, Reader, Rows, ServerError};
 use crate::scram::Scram;
 use crate::sys;
 
 const INITIAL_BUFFER: usize = 16 * 1024;
 /// The largest backend message that is accepted.
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
+/// How long the server has to stop a query that was cancelled for taking too long.
+const CANCEL_GRACE_SECONDS: u64 = 5;
+/// How much of the data of a `COPY` goes in one message.
+const COPY_CHUNK: usize = 64 * 1024;
 
 pub enum Error {
     /// A system call failed, with this negated error number.
@@ -22,6 +27,11 @@ pub enum Error {
     Closed,
     /// The server didn't answer the connection in time.
     Timeout,
+    /// A statement ran past `Config::query_timeout` and was cancelled. The
+    /// connection is still usable, unless the server didn't stop in time.
+    QueryTimeout,
+    /// A `commit` found that the transaction had failed, so the server rolled it back.
+    RolledBack,
     /// The server sent something that isn't the protocol.
     Protocol(&'static str),
     /// Authentication couldn't be done, or the server failed to prove itself.
@@ -52,6 +62,8 @@ impl Error {
             }
             Error::Closed => b"the server closed the connection".to_vec(),
             Error::Timeout => b"the server took too long to connect".to_vec(),
+            Error::QueryTimeout => b"the statement took too long and was cancelled".to_vec(),
+            Error::RolledBack => b"the transaction had failed, so it was rolled back".to_vec(),
             Error::Protocol(what) => what.as_bytes().to_vec(),
             Error::Auth(what) => what.as_bytes().to_vec(),
             Error::Server(error) => {
@@ -71,6 +83,8 @@ pub struct Config {
     password: Vec<u8>,
     database: Vec<u8>,
     connect_timeout: Duration,
+    query_timeout: Option<Duration>,
+    statement_cache: usize,
 }
 
 impl Clone for Config {
@@ -82,6 +96,8 @@ impl Clone for Config {
             password: self.password.clone(),
             database: self.database.clone(),
             connect_timeout: self.connect_timeout,
+            query_timeout: self.query_timeout,
+            statement_cache: self.statement_cache,
         }
     }
 }
@@ -96,6 +112,8 @@ impl Config {
             password: Vec::new(),
             database: user.as_bytes().to_vec(),
             connect_timeout: Duration::from_secs(5),
+            query_timeout: None,
+            statement_cache: 64,
         }
     }
 
@@ -127,6 +145,51 @@ impl Config {
     }
 }
 
+impl Config {
+    /// How long one statement may run. Past it, the server is asked to cancel
+    /// the statement, and the call gives `Error::QueryTimeout`. The default is no limit.
+    pub fn query_timeout(mut self, duration: Duration) -> Config {
+        self.query_timeout = Some(duration);
+        self
+    }
+
+    /// How many of the statements that `execute` runs stay prepared on a
+    /// connection, so that running one again skips its parsing and planning.
+    /// The default is 64, and 0 keeps none.
+    pub fn statement_cache(mut self, size: usize) -> Config {
+        self.statement_cache = size;
+        self
+    }
+}
+
+/// What it takes to stop the statement that a connection is running, from
+/// another task: `Client::canceller` gives one.
+pub struct Canceller {
+    handle: Handle,
+    address: [u8; 4],
+    port: u16,
+    pid: u32,
+    key: u32,
+}
+
+impl Canceller {
+    /// Asks the server to cancel what the connection is running. The
+    /// statement then fails with code `57014`. If it has already finished,
+    /// nothing happens.
+    pub async fn cancel(&self) -> Result<(), Error> {
+        let stream = match self.handle.connect(self.address, self.port).await {
+            Ok(stream) => stream,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        let mut message = Vec::with_capacity(16);
+        protocol::cancel_request(&mut message, self.pid, self.key);
+        match stream.write_all(&message).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+}
+
 /// A statement that the server has parsed, for this connection only.
 pub struct Statement {
     name: Vec<u8>,
@@ -148,6 +211,29 @@ pub struct Client {
     is_broken: bool,
     /// `I` when idle, `T` in a transaction, and `E` in a failed one.
     pub status: u8,
+    handle: Handle,
+    address: [u8; 4],
+    port: u16,
+    /// The server's process for this connection, and the key to cancel it with.
+    pid: u32,
+    key: u32,
+    query_timeout: Option<Duration>,
+    deadline: Deadline,
+    /// Whether reads give up at the deadline.
+    is_timed: bool,
+    notifications: Vec<Notification>,
+    /// Set when a `Transaction` is dropped unfinished: the next call rolls back first.
+    owes_rollback: bool,
+    /// The statements that `execute` keeps prepared: their SQL and their
+    /// names, the most recently used first.
+    cache: Vec<(Vec<u8>, Vec<u8>)>,
+    cache_size: usize,
+    /// Names of statements pushed out of the cache, to free with the next call.
+    evicted: Vec<Vec<u8>>,
+    /// Whether the server has parsed a statement since the last send.
+    has_parsed: bool,
+    opened: Instant,
+    used: Instant,
 }
 
 impl Client {
@@ -177,6 +263,22 @@ impl Client {
             owed: 0,
             is_broken: false,
             status: b'I',
+            handle: handle.clone(),
+            address: config.address,
+            port: config.port,
+            pid: 0,
+            key: 0,
+            query_timeout: config.query_timeout,
+            deadline: handle.deadline(config.connect_timeout),
+            is_timed: false,
+            notifications: Vec::new(),
+            owes_rollback: false,
+            cache: Vec::new(),
+            cache_size: config.statement_cache,
+            evicted: Vec::new(),
+            has_parsed: false,
+            opened: Instant::now(),
+            used: Instant::now(),
         };
         protocol::startup(&mut client.output, &config.user, &config.database);
         client.send().await?;
@@ -192,7 +294,32 @@ impl Client {
     /// Whether the connection can take another call: it hasn't failed, the
     /// server owes it nothing, and no transaction is open.
     pub fn is_idle(&self) -> bool {
-        !self.is_broken && self.owed == 0 && self.queued == 0 && self.status == b'I'
+        !self.is_broken && self.owed == 0 && self.queued == 0 && self.status == b'I' && !self.owes_rollback
+    }
+
+    /// How long ago the connection was opened.
+    pub fn age(&self) -> Duration {
+        self.opened.elapsed()
+    }
+
+    /// How long ago the connection last finished a call.
+    pub fn idle_for(&self) -> Duration {
+        self.used.elapsed()
+    }
+
+    /// The server's process for this connection, as `pg_backend_pid()` gives it.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// What another task needs to cancel a statement that this connection runs.
+    pub fn canceller(&self) -> Canceller {
+        Canceller { handle: self.handle.clone(), address: self.address, port: self.port, pid: self.pid, key: self.key }
+    }
+
+    /// Changes the limit that `Config::query_timeout` set, for the calls that follow.
+    pub fn set_query_timeout(&mut self, limit: Option<Duration>) {
+        self.query_timeout = limit;
     }
 
     async fn authenticate(&mut self, config: &Config) -> Result<(), Error> {
@@ -210,6 +337,12 @@ impl Client {
                 }
                 self.status = if to > from { self.input[from] } else { b'I' };
                 return Ok(());
+            }
+            if tag == b'K' {
+                let mut reader = Reader::new(&self.input[from..to]);
+                self.pid = reader.u32();
+                self.key = reader.u32();
+                continue;
             }
             if tag != b'R' {
                 continue;
@@ -309,7 +442,14 @@ impl Client {
                 let size = self.input.len();
                 self.input.resize(size * 2, 0);
             }
-            match self.stream.read(&mut self.input[self.filled..]).await {
+            let read = if self.is_timed {
+                self.stream.read_by(&mut self.input[self.filled..], &self.deadline).await
+            } else {
+                self.stream.read(&mut self.input[self.filled..]).await
+            };
+            match read {
+                // The limit passed. The connection is whole: nothing was half read.
+                Err(TIMED_OUT) if self.is_timed => return Err(Error::QueryTimeout),
                 Ok(0) => {
                     self.is_broken = true;
                     return Err(Error::Closed);
@@ -325,43 +465,99 @@ impl Client {
 
     /// Reads up to the next `ReadyForQuery`.
     async fn result(&mut self) -> Result<Rows, Error> {
+        self.result_of_copy(None, None).await
+    }
+
+    /// Reads up to the next `ReadyForQuery`. If the server asks for the data
+    /// of a `COPY`, it gets `copy_in`, and what it sends for one goes to `copy_out`.
+    async fn result_of_copy(&mut self, copy_in: Option<&[u8]>, mut copy_out: Option<&mut Vec<u8>>) -> Result<Rows, Error> {
         let mut rows = Rows::new();
         let mut failure: Option<Error> = None;
+        let mut has_timed_out = false;
+        self.is_timed = false;
+        if let Some(limit) = self.query_timeout {
+            self.deadline.reset(limit);
+            self.is_timed = true;
+        }
         loop {
             let (tag, from, to) = match self.next().await {
                 Ok(message) => message,
+                Err(Error::QueryTimeout) if !has_timed_out => {
+                    // Ask the server to stop, and give it a while to say that it did.
+                    has_timed_out = true;
+                    let _ = self.handle.timeout(Duration::from_secs(CANCEL_GRACE_SECONDS), self.canceller().cancel()).await;
+                    self.deadline.reset(Duration::from_secs(CANCEL_GRACE_SECONDS));
+                    continue;
+                }
+                Err(Error::QueryTimeout) => {
+                    self.is_timed = false;
+                    self.is_broken = true;
+                    return Err(Error::QueryTimeout);
+                }
                 // A fatal error is the server's last word before it hangs up.
-                Err(error) => return Err(failure.unwrap_or(error)),
+                Err(error) => {
+                    self.is_timed = false;
+                    return Err(failure.unwrap_or(error));
+                }
             };
-            let body = &self.input[from..to];
             if tag == b'D' {
-                if !rows.push(body) {
+                if !rows.push(&self.input[from..to]) {
                     self.is_broken = true;
                     return Err(Error::Protocol("a malformed row"));
                 }
             } else if tag == b'T' {
-                if !rows.describe(body) {
+                if !rows.describe(&self.input[from..to]) {
                     self.is_broken = true;
                     return Err(Error::Protocol("a malformed row description"));
                 }
             } else if tag == b'C' {
-                rows.complete(body);
+                rows.complete(&self.input[from..to]);
             } else if tag == b'E' {
                 if failure.is_none() {
-                    failure = Some(Error::Server(protocol::server_error(body)));
+                    failure = Some(Error::Server(protocol::server_error(&self.input[from..to])));
+                }
+            } else if tag == b'1' {
+                self.has_parsed = true;
+            } else if tag == b'A' {
+                if let Some(notification) = protocol::notification(&self.input[from..to]) {
+                    self.notifications.push(notification);
+                }
+            } else if tag == b'G' {
+                // The server waits for the data of a `COPY ... FROM STDIN`.
+                match copy_in {
+                    Some(data) => {
+                        let mut sent = 0;
+                        while sent < data.len() {
+                            let end = if data.len() - sent > COPY_CHUNK { sent + COPY_CHUNK } else { data.len() };
+                            protocol::copy_data(&mut self.output, &data[sent..end]);
+                            sent = end;
+                        }
+                        protocol::copy_done(&mut self.output);
+                    }
+                    None => protocol::copy_fail(&mut self.output, b"this call carries no data: use copy_in"),
+                }
+                self.send().await?;
+            } else if tag == b'd' {
+                if let Some(out) = &mut copy_out {
+                    out.extend_from_slice(&self.input[from..to]);
                 }
             } else if tag == b'Z' {
-                self.status = if to > from { body[0] } else { b'I' };
+                self.status = if to > from { self.input[from] } else { b'I' };
                 if self.owed > 0 {
                     self.owed -= 1;
+                }
+                self.is_timed = false;
+                self.used = Instant::now();
+                if has_timed_out {
+                    return Err(Error::QueryTimeout);
                 }
                 return match failure {
                     Some(error) => Err(error),
                     None => Ok(rows),
                 };
             }
-            // Notices, parameter changes, notifications and the extended
-            // protocol's acknowledgements need no action.
+            // Notices, parameter changes and the extended protocol's
+            // acknowledgements need no action.
         }
     }
 
@@ -376,8 +572,67 @@ impl Client {
 
     /// Runs one statement with parameters, which are `$1`, `$2` and so on in
     /// `sql`. Each is its value's text, or `None` for a null.
+    ///
+    /// The statement stays prepared on the connection, so running the same
+    /// SQL again skips its parsing: see `Config::statement_cache`.
     pub async fn execute(&mut self, sql: &str, parameters: &[Option<&[u8]>]) -> Result<Rows, Error> {
         self.flush_queue().await?;
+        if self.cache_size == 0 {
+            return self.execute_unnamed(sql, parameters).await;
+        }
+        let mut found: Option<usize> = None;
+        let mut i = 0;
+        while i < self.cache.len() {
+            if self.cache[i].0 == sql.as_bytes() {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        self.free_evicted();
+        let name = match found {
+            Some(at) => {
+                let entry = self.cache.remove(at);
+                let name = entry.1.clone();
+                self.cache.insert(0, entry);
+                name
+            }
+            None => {
+                let name = self.new_name();
+                protocol::parse(&mut self.output, &name, sql.as_bytes());
+                name
+            }
+        };
+        self.has_parsed = false;
+        self.queue_bound(&name, parameters);
+        self.queued = 0;
+        self.owed += 1;
+        self.send().await?;
+        let result = self.result().await;
+        if found.is_none() && self.has_parsed {
+            // The statement exists on the server now, whatever became of its run.
+            self.cache.insert(0, (sql.as_bytes().to_vec(), name));
+            if self.cache.len() > self.cache_size {
+                if let Some(last) = self.cache.pop() {
+                    self.evicted.push(last.1);
+                }
+            }
+            return result;
+        }
+        match result {
+            // The tables changed under a kept statement, or something freed
+            // it: outside a transaction, it can go again from scratch.
+            Err(Error::Server(error)) if found.is_some() && self.status == b'I' && (error.code == b"0A000" || error.code == b"26000") => {
+                let entry = self.cache.remove(0);
+                self.evicted.push(entry.1);
+                self.execute_unnamed(sql, parameters).await
+            }
+            result => result,
+        }
+    }
+
+    async fn execute_unnamed(&mut self, sql: &str, parameters: &[Option<&[u8]>]) -> Result<Rows, Error> {
+        self.free_evicted();
         protocol::parse(&mut self.output, b"", sql.as_bytes());
         self.queue_bound(b"", parameters);
         self.queued = 0;
@@ -386,9 +641,15 @@ impl Client {
         self.result().await
     }
 
-    /// Has the server parse and plan `sql` once, to run many times.
-    pub async fn prepare(&mut self, sql: &str) -> Result<Statement, Error> {
-        self.flush_queue().await?;
+    /// Queues the freeing of the statements that left the cache, ahead of
+    /// whatever is about to be sent.
+    fn free_evicted(&mut self) {
+        while let Some(name) = self.evicted.pop() {
+            protocol::close_statement(&mut self.output, &name);
+        }
+    }
+
+    fn new_name(&mut self) -> Vec<u8> {
         let mut name = b"s".to_vec();
         let mut number = self.statements;
         self.statements += 1;
@@ -399,6 +660,18 @@ impl Client {
                 break;
             }
         }
+        name
+    }
+
+    /// How many statements `execute` keeps prepared on this connection.
+    pub fn cached_statements(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Has the server parse and plan `sql` once, to run many times.
+    pub async fn prepare(&mut self, sql: &str) -> Result<Statement, Error> {
+        self.flush_queue().await?;
+        let name = self.new_name();
         protocol::parse(&mut self.output, &name, sql.as_bytes());
         protocol::sync(&mut self.output);
         self.owed += 1;
@@ -449,12 +722,113 @@ impl Client {
         Ok(results)
     }
 
-    /// Runs what is queued before a call that isn't part of the pipeline.
+    /// Runs what is queued before a call that isn't part of the pipeline,
+    /// and rolls back a transaction that was dropped unfinished.
     async fn flush_queue(&mut self) -> Result<(), Error> {
         if self.queued > 0 {
             self.flush().await?;
         }
+        if self.owes_rollback {
+            self.owes_rollback = false;
+            protocol::query(&mut self.output, b"ROLLBACK");
+            self.owed += 1;
+            self.send().await?;
+            self.result().await?;
+        }
         Ok(())
+    }
+
+    /// Starts a transaction. What the guard runs is part of it, until its
+    /// `commit` or `rollback`. A guard that is dropped without either rolls
+    /// back, with the connection's next call.
+    pub async fn begin(&mut self) -> Result<Transaction<'_>, Error> {
+        self.query("BEGIN").await?;
+        Ok(Transaction { client: self, is_finished: false })
+    }
+
+    /// Loads `data` with a `COPY ... FROM STDIN` statement, and gives how
+    /// many rows went in. The data is in the format that the statement
+    /// names: by default, a line per row with tabs between the values.
+    pub async fn copy_in(&mut self, sql: &str, data: &[u8]) -> Result<u64, Error> {
+        self.flush_queue().await?;
+        protocol::query(&mut self.output, sql.as_bytes());
+        self.owed += 1;
+        self.send().await?;
+        Ok(self.result_of_copy(Some(data), None).await?.affected)
+    }
+
+    /// Runs a `COPY ... TO STDOUT` statement, and gives all that it wrote.
+    pub async fn copy_out(&mut self, sql: &str) -> Result<Vec<u8>, Error> {
+        self.flush_queue().await?;
+        protocol::query(&mut self.output, sql.as_bytes());
+        self.owed += 1;
+        self.send().await?;
+        let mut out = Vec::new();
+        self.result_of_copy(None, Some(&mut out)).await?;
+        Ok(out)
+    }
+
+    /// Subscribes to a channel, whose name is quoted as needed.
+    pub async fn listen(&mut self, channel: &str) -> Result<(), Error> {
+        let mut sql = String::from("LISTEN \"");
+        for letter in channel.chars() {
+            if letter == '"' {
+                sql.push('"');
+            }
+            sql.push(letter);
+        }
+        sql.push('"');
+        self.query(&sql).await?;
+        Ok(())
+    }
+
+    /// Sends `payload` to every session that listens to `channel`.
+    pub async fn notify(&mut self, channel: &str, payload: &str) -> Result<(), Error> {
+        self.execute("select pg_notify($1, $2)", &[Some(channel.as_bytes()), Some(payload.as_bytes())]).await?;
+        Ok(())
+    }
+
+    /// The notifications that arrived while other calls were reading, oldest first.
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    /// The next notification: one that already arrived, or else it waits for
+    /// one, for as long as `limit` says, and forever with `None`. It gives
+    /// `Ok(None)` if the limit passes.
+    pub async fn notification(&mut self, limit: Option<Duration>) -> Result<Option<Notification>, Error> {
+        self.flush_queue().await?;
+        if !self.notifications.is_empty() {
+            return Ok(Some(self.notifications.remove(0)));
+        }
+        self.is_timed = false;
+        if let Some(limit) = limit {
+            self.deadline.reset(limit);
+            self.is_timed = true;
+        }
+        let mut failure: Option<Error> = None;
+        loop {
+            let (tag, from, to) = match self.next().await {
+                Ok(message) => message,
+                Err(Error::QueryTimeout) => {
+                    self.is_timed = false;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.is_timed = false;
+                    return Err(failure.unwrap_or(error));
+                }
+            };
+            if tag == b'A' {
+                if let Some(notification) = protocol::notification(&self.input[from..to]) {
+                    self.is_timed = false;
+                    return Ok(Some(notification));
+                }
+            } else if tag == b'E' {
+                // Unasked, an error is the server saying why it is about to hang up.
+                failure = Some(Error::Server(protocol::server_error(&self.input[from..to])));
+            }
+        }
     }
 
     /// Says goodbye and closes the socket.
@@ -462,5 +836,76 @@ impl Client {
         self.output.clear();
         protocol::terminate(&mut self.output);
         let _ = self.send().await;
+    }
+}
+
+/// A transaction in progress: `Client::begin` gives one. It runs whatever a
+/// `Client` runs.
+pub struct Transaction<'a> {
+    client: &'a mut Client,
+    is_finished: bool,
+}
+
+impl Deref for Transaction<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        self.client
+    }
+}
+
+impl DerefMut for Transaction<'_> {
+    fn deref_mut(&mut self) -> &mut Client {
+        self.client
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            self.client.owes_rollback = true;
+        }
+    }
+}
+
+fn quoted(prefix: &str, name: &str) -> String {
+    let mut sql = String::from(prefix);
+    sql.push('"');
+    for letter in name.chars() {
+        if letter == '"' {
+            sql.push('"');
+        }
+        sql.push(letter);
+    }
+    sql.push('"');
+    sql
+}
+
+impl Transaction<'_> {
+    /// Makes the transaction's changes permanent. If a statement in it had
+    /// failed, the server rolls back instead, and this gives `Error::RolledBack`.
+    pub async fn commit(mut self) -> Result<(), Error> {
+        self.is_finished = true;
+        let rows = self.client.query("COMMIT").await?;
+        if rows.command == b"ROLLBACK" { Err(Error::RolledBack) } else { Ok(()) }
+    }
+
+    /// Undoes the transaction's changes.
+    pub async fn rollback(mut self) -> Result<(), Error> {
+        self.is_finished = true;
+        self.client.query("ROLLBACK").await?;
+        Ok(())
+    }
+
+    /// Marks a point to roll back to without giving up the whole transaction.
+    pub async fn savepoint(&mut self, name: &str) -> Result<(), Error> {
+        self.client.query(&quoted("SAVEPOINT ", name)).await?;
+        Ok(())
+    }
+
+    /// Undoes what was done since the savepoint, which also clears a failure since it.
+    pub async fn rollback_to(&mut self, name: &str) -> Result<(), Error> {
+        self.client.query(&quoted("ROLLBACK TO SAVEPOINT ", name)).await?;
+        Ok(())
     }
 }

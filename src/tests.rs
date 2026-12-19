@@ -424,6 +424,153 @@ fn reads_the_count_of_a_command() {
     assert!(rows.affected == 0);
 }
 
+// ---- Cancelling, COPY, statements and notifications
+
+#[test]
+fn writes_a_cancel_request_and_an_ssl_request() {
+    let mut out = Vec::new();
+    protocol::cancel_request(&mut out, 0x01020304, 0xa0b0c0d0);
+    assert!(out == [0, 0, 0, 16, 4, 210, 22, 46, 1, 2, 3, 4, 0xa0, 0xb0, 0xc0, 0xd0]);
+    let mut out = Vec::new();
+    protocol::ssl_request(&mut out);
+    assert!(out == [0, 0, 0, 8, 4, 210, 22, 47]);
+}
+
+#[test]
+fn writes_the_copy_messages() {
+    let mut out = Vec::new();
+    protocol::copy_data(&mut out, b"1\tone\n");
+    protocol::copy_done(&mut out);
+    protocol::copy_fail(&mut out, b"no");
+    assert!(out == b"d\x00\x00\x00\x0a1\tone\nc\x00\x00\x00\x04f\x00\x00\x00\x07no\x00");
+    let mut out = Vec::new();
+    protocol::close_statement(&mut out, b"s12");
+    assert!(out == b"C\x00\x00\x00\x09Ss12\x00");
+    match protocol::frame(&out, 1024) {
+        Frame::Message(tag, end) => assert!(tag == b'C' && end == out.len()),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn reads_a_notification() {
+    let notification = protocol::notification(b"\x00\x00\x30\x39news\x00hello there\x00");
+    assert!(notification.is_some());
+    if let Some(notification) = notification {
+        assert!(notification.pid == 12345);
+        assert!(notification.channel == b"news");
+        assert!(notification.payload == b"hello there");
+    }
+    assert!(protocol::notification(b"\x00\x00\x30\x39news\x00").is_none());
+    assert!(protocol::notification(b"\x00\x00").is_none());
+    assert!(protocol::notification(b"\x00\x00\x30\x39news\x00\x00").map(|notification| notification.payload.len()) == Some(0));
+}
+
+#[test]
+fn reads_the_tag_of_a_command() {
+    let mut rows = Rows::new();
+    rows.complete(b"INSERT 0 15\x00");
+    assert!(rows.command == b"INSERT");
+    rows.complete(b"SELECT 2\x00");
+    assert!(rows.command == b"SELECT");
+    rows.complete(b"CREATE TABLE\x00");
+    assert!(rows.command == b"CREATE TABLE");
+    rows.complete(b"ROLLBACK\x00");
+    assert!(rows.command == b"ROLLBACK" && rows.affected == 0);
+    rows.complete(b"");
+    assert!(rows.command.is_empty());
+}
+
+// ---- Typed values
+
+/// One row of one column that holds `text`.
+fn one(text: &[u8]) -> Rows {
+    let mut rows = Rows::new();
+    assert!(rows.describe(b"\x00\x01v\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00"));
+    let mut row = vec![0, 1];
+    row.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    row.extend_from_slice(text);
+    assert!(rows.push(&row));
+    rows
+}
+
+#[test]
+fn reads_columns_by_name() {
+    let rows = two_rows();
+    assert!(rows.column("id") == Some(0));
+    assert!(rows.column("name") == Some(1));
+    assert!(rows.column("nam").is_none());
+    assert!(rows.get_str(0, 1) == Some("ana"));
+    assert!(one(b"\xff\xfe").get_str(0, 0).is_none());
+}
+
+#[test]
+fn reads_floats() {
+    assert!(one(b"1.5").get_f64(0, 0) == Some(1.5));
+    assert!(one(b"-0.001").get_f64(0, 0) == Some(-0.001));
+    assert!(one(b"1e+300").get_f64(0, 0) == Some(1e300));
+    assert!(one(b"42").get_f64(0, 0) == Some(42.0));
+    assert!(one(b"Infinity").get_f64(0, 0) == Some(f64::INFINITY));
+    assert!(one(b"-Infinity").get_f64(0, 0) == Some(f64::NEG_INFINITY));
+    assert!(one(b"NaN").get_f64(0, 0).map(|value| value.is_nan()) == Some(true));
+    assert!(one(b"").get_f64(0, 0).is_none());
+    assert!(one(b"abc").get_f64(0, 0).is_none());
+    assert!(one(b"1.5x").get_f64(0, 0).is_none());
+    assert!(two_rows().get_f64(1, 1).is_none());
+}
+
+#[test]
+fn reads_bytes_and_uuids() {
+    assert!(one(b"\\x00ffAb").get_bytes(0, 0) == Some(vec![0, 0xff, 0xab]));
+    assert!(one(b"\\x").get_bytes(0, 0) == Some(Vec::new()));
+    assert!(one(b"\\x0").get_bytes(0, 0).is_none());
+    assert!(one(b"\\x0g").get_bytes(0, 0).is_none());
+    assert!(one(b"00ff").get_bytes(0, 0).is_none());
+    assert!(one(b"").get_bytes(0, 0).is_none());
+    assert!(
+        one(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").get_uuid(0, 0)
+            == Some([0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a, 0x11])
+    );
+    assert!(one(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1").get_uuid(0, 0).is_none());
+    assert!(one(b"a0eebc99x9c0b-4ef8-bb6d-6bb9bd380a11").get_uuid(0, 0).is_none());
+    assert!(one(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1g").get_uuid(0, 0).is_none());
+    assert!(one(b"a0eebc999c0b4ef8bb6d6bb9bd380a11----").get_uuid(0, 0).is_none());
+}
+
+#[test]
+fn reads_dates() {
+    assert!(one(b"1970-01-01").get_date(0, 0) == Some(0));
+    assert!(one(b"1969-12-31").get_date(0, 0) == Some(-1));
+    assert!(one(b"2000-03-01").get_date(0, 0) == Some(11017));
+    assert!(one(b"2024-02-29").get_date(0, 0) == Some(19782));
+    assert!(one(b"0001-01-01").get_date(0, 0) == Some(-719162));
+    assert!(one(b"10000-01-01").get_date(0, 0) == Some(2932897));
+    assert!(one(b"infinity").get_date(0, 0).is_none());
+    assert!(one(b"2024-13-01").get_date(0, 0).is_none());
+    assert!(one(b"2024-02-29 BC").get_date(0, 0).is_none());
+    assert!(one(b"2024-2-29").get_date(0, 0).is_none());
+    assert!(one(b"").get_date(0, 0).is_none());
+}
+
+#[test]
+fn reads_timestamps() {
+    assert!(one(b"1970-01-01 00:00:00").get_timestamp(0, 0) == Some(0));
+    assert!(one(b"2024-02-29 12:34:56").get_timestamp(0, 0) == Some(1709210096000000));
+    assert!(one(b"2024-02-29 12:34:56.789").get_timestamp(0, 0) == Some(1709210096789000));
+    assert!(one(b"2024-02-29 12:34:56.000001").get_timestamp(0, 0) == Some(1709210096000001));
+    assert!(one(b"2024-02-29 12:34:56+00").get_timestamp(0, 0) == Some(1709210096000000));
+    assert!(one(b"2024-02-29 09:34:56.5-03").get_timestamp(0, 0) == Some(1709210096500000));
+    assert!(one(b"2024-02-29 18:04:56+05:30").get_timestamp(0, 0) == Some(1709210096000000));
+    assert!(one(b"1969-12-31 23:59:59.5").get_timestamp(0, 0) == Some(-500000));
+    assert!(one(b"infinity").get_timestamp(0, 0).is_none());
+    assert!(one(b"2024-02-29").get_timestamp(0, 0).is_none());
+    assert!(one(b"2024-02-29 12:34").get_timestamp(0, 0).is_none());
+    assert!(one(b"2024-02-29 12:34:56 BC").get_timestamp(0, 0).is_none());
+    assert!(one(b"2024-02-29 12:34:56.").get_timestamp(0, 0).is_none());
+    assert!(one(b"2024-02-29 12:34:56+").get_timestamp(0, 0).is_none());
+    assert!(one(b"2024-02-29T12:34:56").get_timestamp(0, 0).is_none());
+}
+
 /// xorshift64, so the runs are the same everywhere.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
